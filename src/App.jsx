@@ -4,44 +4,39 @@ import { useGoogleCalendar } from './hooks/useGoogleCalendar';
 import { useGeocoding } from './hooks/useGeocoding';
 import { useTravelTime } from './hooks/useTravelTime';
 import { getEventOverrides, setEventOverride } from './utils/storage';
-import { calculateWeekScore, formatDuration } from './utils/travelScore';
+import { calculateWeekScore, formatDuration, getScoreLevel } from './utils/travelScore';
 import { DUMMY_EVENTS, normalizeDummyEvents } from './data/dummyEvents';
 import GoogleAuthButton from './components/GoogleAuthButton';
 import EventList from './components/EventList';
 import MapView from './components/MapView';
 import WeekView from './components/WeekView';
 
-const VIEWS = [
-  { id: 'events', label: 'Termine' },
-  { id: 'week', label: 'Woche' },
-  { id: 'map', label: 'Karte' },
+const NAV_ITEMS = [
+  { id: 'events', label: 'TERMINE', icon: 'event_note', pageTitle: 'Terminübersicht' },
+  { id: 'week', label: 'WOCHE', icon: 'calendar_view_week', pageTitle: 'Wochenansicht' },
+  { id: 'map', label: 'KARTE', icon: 'map', pageTitle: 'Reise-Karte' },
 ];
 
 const dummyNormalized = normalizeDummyEvents(DUMMY_EVENTS);
 
-function fmtTime(s) {
-  if (!s) return '';
-  return new Date(s).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
-}
-function fmtDateCompact(s) {
-  if (!s) return '';
-  const d = new Date(s);
-  const days = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
-  return `${days[d.getDay()]}, ${d.getDate()}.${d.getMonth() + 1}.`;
+function getISOWeek(d) {
+  const date = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  date.setUTCDate(date.getUTCDate() + 4 - (date.getUTCDay() || 7));
+  return Math.ceil(((date - new Date(Date.UTC(date.getUTCFullYear(), 0, 1))) / 86400000 + 1) / 7);
 }
 
 export default function App() {
   const { isSignedIn, events: calEvents, loading, error, signIn, signOut } = useGoogleCalendar();
   const { geocodeBatch, geocoding } = useGeocoding();
-  const { calculateDayTravel, loading: travelLoading } = useTravelTime();
-
-  // Use Google events when signed in, otherwise dummy data
-  const rawEvents = isSignedIn ? calEvents : dummyNormalized;
-  const hasData = rawEvents.length > 0;
+  const { calculateDayTravel } = useTravelTime();
 
   const [now, setNow] = useState(new Date());
   useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
 
+  const rawEvents = isSignedIn ? calEvents : dummyNormalized;
+  const hasData = rawEvents.length > 0;
+
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [activeView, setActiveView] = useState('events');
   const [overrides, setOverrides] = useState(getEventOverrides());
   const [coords, setCoords] = useState({});
@@ -53,226 +48,221 @@ export default function App() {
     return rawEvents.map((e) => {
       const ov = overrides[e.id] || {};
       const address = ov.address || e.location || '';
-      // For dummy events, respect _dummyType as default
       const defaultType = e._dummyType || (address ? 'mandant' : 'intern');
-      const type = ov.type || defaultType;
-      return { ...e, address, type, coords: coords[address] || null };
+      return { ...e, address, type: ov.type || defaultType, coords: coords[address] || null };
     });
   }, [rawEvents, overrides, coords]);
 
-  const mandantCount = useMemo(
-    () => enrichedEvents.filter((e) => e.type === 'mandant').length,
-    [enrichedEvents]
-  );
-
+  const mandantCount = useMemo(() => enrichedEvents.filter((e) => e.type === 'mandant').length, [enrichedEvents]);
   const weekScore = useMemo(() => calculateWeekScore(travelSegments), [travelSegments]);
+  const scoreLevel = getScoreLevel(weekScore.totalKm);
+  const statusLabel = { green: 'OPTIMAL', yellow: 'ERHÖHT', red: 'KRITISCH' }[scoreLevel];
+  const statusColor = { green: '#2a7d6f', yellow: '#515f74', red: '#ba1a1a' }[scoreLevel];
 
-  const upcomingEvents = useMemo(() => {
-    const now = new Date('2026-04-06T00:00:00'); // Use a fixed date for dummy data context
-    const ref = isSignedIn ? new Date() : now;
-    return enrichedEvents
-      .filter((e) => new Date(e.start) >= ref && e.type === 'mandant')
-      .sort((a, b) => new Date(a.start) - new Date(b.start))
-      .slice(0, 3);
-  }, [enrichedEvents, isSignedIn]);
+  // Compute KW range from all events
+  const kwRange = useMemo(() => {
+    const kws = new Set();
+    for (const e of enrichedEvents) kws.add(getISOWeek(new Date(e.start)));
+    const sorted = [...kws].sort((a, b) => a - b);
+    return sorted.length > 0 ? `KW ${sorted[0]}–${sorted[sorted.length - 1]}` : '';
+  }, [enrichedEvents]);
 
   const addressKey = enrichedEvents.map((e) => e.address).join(',');
   useEffect(() => {
     const addresses = enrichedEvents.map((e) => e.address).filter((a) => a && a.trim().length > 3);
     const unique = [...new Set(addresses)];
     const missing = unique.filter((a) => !coords[a]);
-    if (missing.length > 0) {
-      geocodeBatch(missing).then((results) => setCoords((prev) => ({ ...prev, ...results })));
-    }
+    if (missing.length > 0) geocodeBatch(missing).then((r) => setCoords((p) => ({ ...p, ...r })));
   }, [addressKey]);
 
-  const handleOverrideChange = useCallback((eventId, override) => {
-    setEventOverride(eventId, override);
-    setOverrides(getEventOverrides());
-  }, []);
+  const handleOverrideChange = useCallback((eventId, override) => { setEventOverride(eventId, override); setOverrides(getEventOverrides()); }, []);
 
-  const handleCalculateTravel = useCallback(
-    async (dayEvents) => {
-      const segments = await calculateDayTravel(dayEvents);
-      setTravelSegments((prev) => {
-        const next = [...prev];
-        for (const seg of segments) {
-          const idx = next.findIndex((s) => s.fromId === seg.fromId && s.toId === seg.toId);
-          if (idx >= 0) next[idx] = seg;
-          else next.push(seg);
-        }
-        return next;
-      });
-    },
-    [calculateDayTravel]
-  );
+  const handleCalculateTravel = useCallback(async (dayEvents) => {
+    const segments = await calculateDayTravel(dayEvents);
+    setTravelSegments((prev) => { const next = [...prev]; for (const seg of segments) { const idx = next.findIndex((s) => s.fromId === seg.fromId && s.toId === seg.toId); if (idx >= 0) next[idx] = seg; else next.push(seg); } return next; });
+  }, [calculateDayTravel]);
+
+  const activeNav = NAV_ITEMS.find((n) => n.id === activeView);
 
   return (
-    <div className="h-screen flex flex-col" style={{ background: 'var(--bg)' }}>
-      {/* ── Header ── */}
-      <header
-        className="h-12 shrink-0 flex items-center px-5 gap-6"
-        style={{ background: 'var(--surface)', borderBottom: '1px solid var(--border)' }}
-      >
-        <div className="flex items-center gap-2.5 mr-4">
-          <div className="w-7 h-7 rounded flex items-center justify-center text-xs font-mono font-bold" style={{ background: 'var(--text-1)', color: 'white' }}>R</div>
-          <span className="text-sm font-semibold" style={{ color: 'var(--text-1)' }}>Route</span>
+    <div className="h-screen flex" style={{ background: 'var(--background)' }}>
+      {/* ── Side Navigation ── */}
+      <aside style={{
+        position: 'fixed', left: 0, top: 0, height: '100vh',
+        width: sidebarOpen ? 288 : 64,
+        background: 'var(--surface-container-lowest)', boxShadow: 'var(--shadow-side)',
+        display: 'flex', flexDirection: 'column', padding: '40px 0', zIndex: 40,
+        transition: 'width 0.25s ease', overflow: 'hidden',
+      }}>
+        {/* Brand + Toggle */}
+        <div style={{ padding: sidebarOpen ? '0 32px' : '0 12px', marginBottom: 48, display: 'flex', alignItems: 'center', justifyContent: sidebarOpen ? 'space-between' : 'center', transition: 'padding 0.25s' }}>
+          {sidebarOpen && (
+            <div>
+              <div style={{ fontSize: 20, fontWeight: 800, letterSpacing: '-0.03em', color: 'var(--primary)' }}>Smart Route</div>
+              <div className="label-meta" style={{ marginTop: 4 }}>by m+a expert</div>
+            </div>
+          )}
+          <button
+            onClick={() => setSidebarOpen((p) => !p)}
+            className="cursor-pointer flex items-center justify-center"
+            style={{ width: 36, height: 36, borderRadius: 8, border: 'none', background: 'var(--surface-container-low)', color: 'var(--secondary)', flexShrink: 0 }}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: 18 }}>{sidebarOpen ? 'chevron_left' : 'chevron_right'}</span>
+          </button>
         </div>
 
-        <nav className="flex-1 flex items-center justify-center gap-6">
-          {VIEWS.map((v) => (
-            <button
-              key={v.id}
-              onClick={() => setActiveView(v.id)}
-              className="relative pb-1 cursor-pointer transition-colors text-sm"
-              style={{ color: activeView === v.id ? 'var(--text-1)' : 'var(--text-2)', fontWeight: activeView === v.id ? 600 : 400 }}
-            >
-              {v.label}
-              {activeView === v.id && (
-                <motion.div layoutId="tab-underline" className="absolute bottom-0 left-0 right-0 h-0.5" style={{ background: 'var(--accent)' }} transition={{ duration: 0.2 }} />
-              )}
-            </button>
-          ))}
+        {/* Nav */}
+        <nav style={{ padding: sidebarOpen ? '0 16px' : '0 8px', display: 'flex', flexDirection: 'column', gap: 4, transition: 'padding 0.25s' }}>
+          {NAV_ITEMS.map((item) => {
+            const isActive = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveView(item.id)}
+                className="flex items-center cursor-pointer transition-all"
+                title={!sidebarOpen ? item.label : undefined}
+                style={{
+                  padding: sidebarOpen ? '12px 16px' : '12px 0', borderRadius: 8, fontSize: 13, fontWeight: isActive ? 700 : 500,
+                  letterSpacing: '0.08em', textTransform: 'uppercase', border: 'none', textAlign: 'left',
+                  justifyContent: sidebarOpen ? 'flex-start' : 'center',
+                  background: isActive ? 'var(--surface)' : 'transparent',
+                  color: isActive ? 'var(--primary)' : 'var(--secondary)',
+                  borderRight: isActive ? '4px solid var(--primary)' : '4px solid transparent',
+                }}
+              >
+                <span className="material-symbols-outlined" style={{ marginRight: sidebarOpen ? 16 : 0, fontSize: 20 }}>{item.icon}</span>
+                {sidebarOpen && item.label}
+              </button>
+            );
+          })}
         </nav>
 
-        <div className="ml-4 flex items-center gap-3">
-          {!isSignedIn && (
-            <span className="text-[10px] px-2 py-0.5 rounded" style={{ background: 'var(--accent-bg)', color: 'var(--accent)' }}>Demo</span>
-          )}
-          {isSignedIn ? (
-            <button onClick={signOut} className="text-xs cursor-pointer hover:underline" style={{ color: 'var(--text-2)' }}>Abmelden</button>
-          ) : (
-            <GoogleAuthButton isSignedIn={false} onSignIn={signIn} loading={loading} />
-          )}
-        </div>
-      </header>
+        {/* ── Reise-Score in Sidebar ── */}
+        {hasData && sidebarOpen && (
+          <div>
+            <div style={{ height: 1, background: '#eceef0', margin: '24px 0' }} />
+            <div style={{ padding: '0 24px' }}>
+              <div className="label-meta" style={{ marginBottom: 4 }}>Reise-Score</div>
+              <div className="label-meta" style={{ color: '#a5833f', marginBottom: 12 }}>{kwRange}</div>
 
-      {/* ── Body ── */}
-      <div className="flex-1 flex min-h-0">
-        {/* Sidebar — always visible when data exists */}
-        {hasData && (
-          <aside className="w-[220px] shrink-0 flex flex-col overflow-y-auto" style={{ background: 'var(--surface)', borderRight: '1px solid var(--border)', padding: '24px 16px' }}>
-            {/* Today / Clock */}
-            <div className="mb-5" style={{ borderBottom: '1px solid var(--border)', paddingBottom: '16px' }}>
-              <div className="text-xs font-medium uppercase tracking-wider mb-2" style={{ color: 'var(--text-2)' }}>
-                {now.toLocaleDateString('de-DE', { weekday: 'long' })}
+              <div style={{ marginBottom: 16 }}>
+                <div style={{ fontSize: 32, fontWeight: 900, color: 'var(--primary)', lineHeight: 1 }}>{weekScore.totalKm}</div>
+                <div className="label-meta" style={{ marginTop: 2 }}>Kilometer</div>
               </div>
-              <div className="font-mono text-base font-semibold" style={{ color: 'var(--text-1)' }}>
-                {now.toLocaleDateString('de-DE', { day: 'numeric', month: 'short', year: 'numeric' })}
-              </div>
-              <div className="font-mono text-sm" style={{ color: 'var(--accent)' }}>
-                {now.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-              </div>
-            </div>
 
-            <div className="mb-6">
-              <div className="text-xs font-medium uppercase tracking-wider mb-4" style={{ color: 'var(--text-2)' }}>Reise-Score</div>
-              <div className="space-y-4">
-                <div>
-                  <div className="font-mono text-2xl font-semibold" style={{ color: 'var(--text-1)' }}>
-                    {weekScore.totalKm} <span className="text-sm font-normal" style={{ color: 'var(--text-2)' }}>km</span>
-                  </div>
-                  <div className="text-xs" style={{ color: 'var(--text-2)' }}>Gesamtstrecke</div>
-                </div>
-                <div>
-                  <div className="font-mono text-2xl font-semibold" style={{ color: 'var(--text-1)' }}>{formatDuration(weekScore.totalMinutes)}</div>
-                  <div className="text-xs" style={{ color: 'var(--text-2)' }}>Fahrzeit</div>
-                </div>
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '12px' }}>
-                  <div className="font-mono text-2xl font-semibold" style={{ color: 'var(--text-1)' }}>{mandantCount}</div>
-                  <div className="text-xs" style={{ color: 'var(--text-2)' }}>Mandanten</div>
-                </div>
+              <div style={{ marginBottom: 16 }}>
+                <div style={{ fontSize: 32, fontWeight: 900, color: 'var(--primary)', lineHeight: 1 }}>{formatDuration(weekScore.totalMinutes) || '–'}</div>
+                <div className="label-meta" style={{ marginTop: 2 }}>Fahrzeit</div>
               </div>
-            </div>
 
-            <div>
-              <div className="text-xs font-medium uppercase tracking-wider mb-3" style={{ color: 'var(--text-2)', borderTop: '1px solid var(--border)', paddingTop: '16px' }}>Nächste Termine</div>
-              {upcomingEvents.length === 0 ? (
-                <div className="text-xs" style={{ color: 'var(--text-2)' }}>Keine Termine</div>
-              ) : (
-                <div className="space-y-3">
-                  {upcomingEvents.map((e) => (
-                    <div key={e.id}>
-                      <div className="text-sm font-medium truncate" style={{ color: 'var(--text-1)' }}>{e.title}</div>
-                      <div className="text-xs" style={{ color: 'var(--text-2)' }}>{fmtDateCompact(e.start)} · {fmtTime(e.start)}</div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+              <div style={{ marginBottom: 8 }}>
+                <div style={{ fontSize: 32, fontWeight: 900, color: 'var(--primary)', lineHeight: 1 }}>{mandantCount}</div>
+                <div className="label-meta" style={{ marginTop: 2 }}>Mandanten</div>
+              </div>
 
-            <div className="mt-auto pt-6 space-y-1">
-              {loading && (
-                <div className="flex items-center gap-2 text-xs" style={{ color: 'var(--text-2)' }}>
-                  <div className="w-2.5 h-2.5 border-2 rounded-full animate-spin" style={{ borderColor: 'var(--accent)', borderTopColor: 'transparent' }} />
-                  Termine laden…
-                </div>
-              )}
-              {geocoding && (
-                <div className="flex items-center gap-2 text-xs" style={{ color: 'var(--text-2)' }}>
-                  <div className="w-2.5 h-2.5 border-2 rounded-full animate-spin" style={{ borderColor: 'var(--accent)', borderTopColor: 'transparent' }} />
-                  Geocoding…
-                </div>
-              )}
-              {error && <div className="text-xs" style={{ color: 'var(--danger)' }}>{error}</div>}
+              <div className="label-meta" style={{ color: statusColor, marginTop: 8 }}>{statusLabel}</div>
             </div>
-          </aside>
+            <div style={{ height: 1, background: '#eceef0', margin: '24px 0' }} />
+          </div>
         )}
 
-        {/* Main content */}
-        <main className="flex-1 min-w-0 flex flex-col">
-          {!hasData && !loading ? (
-            <div className="flex-1 flex flex-col items-center justify-center text-center px-8">
-              <div className="w-12 h-12 rounded-lg flex items-center justify-center text-xl font-mono font-bold mb-5" style={{ background: 'var(--text-1)', color: 'white' }}>R</div>
-              <h2 className="text-xl font-semibold mb-2" style={{ color: 'var(--text-1)' }}>Route</h2>
-              <p className="text-sm max-w-sm mb-6" style={{ color: 'var(--text-2)' }}>
-                Verbinde deinen Google Kalender, um Mandantentermine auf der Karte zu sehen und Reiserouten zu optimieren.
-              </p>
-              <GoogleAuthButton isSignedIn={false} onSignIn={signIn} loading={loading} />
+        {/* Footer / Status */}
+        <div style={{ padding: sidebarOpen ? '0 24px' : '0 8px', marginTop: 'auto', transition: 'padding 0.25s' }}>
+          {sidebarOpen && (loading || geocoding) && (
+            <div className="label-meta flex items-center gap-2" style={{ marginBottom: 12 }}>
+              <div className="w-3 h-3 border-2 rounded-full animate-spin" style={{ borderColor: 'var(--on-tertiary-container)', borderTopColor: 'transparent' }} />
+              {loading ? 'Termine laden…' : 'Geocoding…'}
             </div>
-          ) : (
-            <AnimatePresence mode="wait">
-              <motion.div
-                key={activeView}
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.1 }}
-                className="flex-1 min-h-0 flex flex-col"
+          )}
+          {sidebarOpen && error && <div className="label-meta" style={{ color: 'var(--error)', marginBottom: 12 }}>{error}</div>}
+          {sidebarOpen && !isSignedIn && <div className="label-meta" style={{ color: 'var(--on-tertiary-container)', background: 'rgba(233,193,118,0.15)', padding: '4px 10px', borderRadius: 6, textAlign: 'center', marginBottom: 12 }}>Demo-Modus</div>}
+          <div style={{ padding: sidebarOpen ? '0 8px' : 0 }}>
+            {sidebarOpen ? (
+              <GoogleAuthButton isSignedIn={isSignedIn} onSignIn={signIn} onSignOut={signOut} loading={loading} />
+            ) : (
+              <button
+                onClick={isSignedIn ? signOut : signIn}
+                className="cursor-pointer flex items-center justify-center"
+                title={isSignedIn ? 'Abmelden' : 'Anmelden'}
+                style={{ width: 48, height: 48, borderRadius: 12, border: 'none', background: 'var(--primary)', color: 'white' }}
               >
-                {activeView === 'map' && <MapView events={enrichedEvents} />}
-                {activeView === 'week' && (
-                  <div className="flex-1 overflow-hidden p-5">
-                    <WeekView events={enrichedEvents} travelSegments={travelSegments} weekOffset={weekOffset} onWeekChange={setWeekOffset} onCalculateTravel={handleCalculateTravel} />
-                  </div>
-                )}
-                {activeView === 'events' && (
-                  <div className="flex-1 overflow-y-auto p-5">
-                    <div className="flex items-center gap-2 mb-4">
+                <span className="material-symbols-outlined" style={{ fontSize: 20 }}>{isSignedIn ? 'logout' : 'login'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </aside>
+
+      {/* ── Main Content ── */}
+      <main style={{ marginLeft: sidebarOpen ? 288 : 64, flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, transition: 'margin-left 0.25s ease' }}>
+        {/* Top Header */}
+        <header className="shrink-0 flex items-center justify-between" style={{ height: 80, padding: '0 64px', background: 'var(--surface)' }}>
+          <div style={{ fontSize: 18, fontWeight: 900, letterSpacing: '-0.03em', color: 'var(--primary)' }}>{activeNav?.pageTitle}</div>
+          <div className="flex items-center gap-3">
+            <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--primary)' }}>
+              {now.toLocaleDateString('de-DE', { weekday: 'long' })},
+            </div>
+            <div style={{ fontSize: 14, fontWeight: 400, color: 'var(--primary)' }}>
+              {now.toLocaleDateString('de-DE', { day: 'numeric', month: 'long', year: 'numeric' })}
+            </div>
+          </div>
+        </header>
+
+        {/* Page Content */}
+        {!hasData && !loading ? (
+          <div className="flex-1 flex flex-col items-center justify-center text-center" style={{ padding: 64 }}>
+            <div style={{ fontSize: 56, fontWeight: 900, letterSpacing: '-0.03em', color: 'var(--primary)', lineHeight: 1.1, marginBottom: 16 }}>Smart Route</div>
+            <div className="label-meta" style={{ marginBottom: 32 }}>M&A Travel Optimizer</div>
+            <GoogleAuthButton isSignedIn={false} onSignIn={signIn} loading={loading} />
+          </div>
+        ) : (
+          <AnimatePresence mode="wait">
+            <motion.div key={activeView} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.1 }} className="flex-1 min-h-0 flex flex-col">
+
+              {/* Hero for week only */}
+              {activeView === 'week' && (
+                <div style={{ padding: '32px 64px 24px' }}>
+                  <div className="label-meta" style={{ color: 'var(--on-tertiary-container)', marginBottom: 8 }}>Reise-Woche {kwRange}</div>
+                  <div style={{ fontSize: '3.5rem', fontWeight: 900, letterSpacing: '-0.03em', color: 'var(--primary)', lineHeight: 1.1 }}>Intelligenter Kalender</div>
+                </div>
+              )}
+
+              {/* Event list hero */}
+              {activeView === 'events' && (
+                <div style={{ padding: '32px 64px 0' }}>
+                  <div className="label-meta" style={{ color: 'var(--on-tertiary-container)', marginBottom: 8 }}>Terminübersicht</div>
+                  <div className="flex items-end justify-between" style={{ marginBottom: 24 }}>
+                    <div style={{ fontSize: '3.5rem', fontWeight: 900, letterSpacing: '-0.03em', color: 'var(--primary)', lineHeight: 1.1 }}>Alle Mandantentermine</div>
+                    <div className="flex gap-2">
                       {[{ id: 'all', label: 'Alle' }, { id: 'travel', label: 'Nur Reise' }].map((f) => (
-                        <button
-                          key={f.id}
-                          onClick={() => setEventFilter(f.id)}
-                          className="px-3 py-1 rounded text-xs cursor-pointer transition-colors"
-                          style={{
-                            background: eventFilter === f.id ? 'var(--accent-bg)' : 'transparent',
-                            color: eventFilter === f.id ? 'var(--accent)' : 'var(--text-2)',
-                            border: `1px solid ${eventFilter === f.id ? 'var(--accent)' : 'var(--border)'}`,
-                            fontWeight: eventFilter === f.id ? 600 : 400,
-                          }}
-                        >
-                          {f.label}
-                        </button>
+                        <button key={f.id} onClick={() => setEventFilter(f.id)} className="cursor-pointer transition-colors" style={{
+                          fontSize: 12, fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase',
+                          padding: '6px 16px', borderRadius: 9999, border: 'none',
+                          background: eventFilter === f.id ? 'var(--primary)' : 'var(--surface-container)',
+                          color: eventFilter === f.id ? 'var(--surface-container-lowest)' : 'var(--secondary)',
+                        }}>{f.label}</button>
                       ))}
                     </div>
-                    <EventList events={enrichedEvents} overrides={overrides} onOverrideChange={handleOverrideChange} filter={eventFilter} />
                   </div>
-                )}
-              </motion.div>
-            </AnimatePresence>
-          )}
-        </main>
-      </div>
+                </div>
+              )}
+
+              {/* Map — full height, no hero */}
+              {activeView === 'map' && <MapView events={enrichedEvents} />}
+              {activeView === 'week' && (
+                <div className="flex-1 overflow-hidden" style={{ padding: '0 64px 32px' }}>
+                  <WeekView events={enrichedEvents} travelSegments={travelSegments} weekOffset={weekOffset} onWeekChange={setWeekOffset} onCalculateTravel={handleCalculateTravel} />
+                </div>
+              )}
+              {activeView === 'events' && (
+                <div className="flex-1 overflow-y-auto" style={{ padding: '0 64px 32px' }}>
+                  <EventList events={enrichedEvents} overrides={overrides} onOverrideChange={handleOverrideChange} filter={eventFilter} />
+                </div>
+              )}
+            </motion.div>
+          </AnimatePresence>
+        )}
+      </main>
     </div>
   );
 }
